@@ -109,50 +109,43 @@ pkill -f 'io.github.ashez2000.toykv.App'
 
 ## Command Reference
 
-ToyKV accepts plain-text commands sent as the body of an HTTP POST request.
+ToyKV exposes a REST-style HTTP API. The key is in the path and the value is the request body.
 
-| Command | Format              | Description                                          | Response                             |
-| :------ | :------------------ | :--------------------------------------------------- | :----------------------------------- |
-| `PING`  | `PING`              | Health check / connectivity test                     | `PONG`                               |
-| `SET`   | `SET <key> <value>` | Stores key-value pair and replicates to peers        | `OK`                                 |
-| `GET`   | `GET <key>`         | Fetches value; returns empty if not found or expired | `<value>` (or empty)                 |
-| `DEL`   | `DEL <key>`         | Deletes a key from the local store                   | `TRUE` if deleted, `FALSE` if absent |
+| Method   | Path          | Description                                   | Response                          |
+| :------- | :------------ | :-------------------------------------------- | :-------------------------------- |
+| `GET`    | `/ping`       | Health check                                  | `200 PONG`                        |
+| `GET`    | `/kv/{key}`   | Fetch a value                                 | `200 <value>` or `404`            |
+| `PUT`    | `/kv/{key}`   | Store the request body and replicate to peers | `201`                             |
+| `DELETE` | `/kv/{key}`   | Delete a key and replicate to peers           | `204` or `404` if the key is absent |
 
 ---
 
 ## Usage Examples
 
-Send commands using `curl`:
-
 ### 1. Ping a node
 
 ```bash
-curl -d "PING" http://localhost:8080
+curl http://localhost:8080/ping
 # Output: PONG
 ```
 
 ### 2. Set a key on Node 8080
 
 ```bash
-curl -d "SET user alice" http://localhost:8080
-# Output: OK
+curl -X PUT -d "alice" http://localhost:8080/kv/user
 ```
 
 ### 3. Read the replicated key from Node 8081 or 8082
 
 ```bash
-curl -d "GET user" http://localhost:8081
-# Output: alice
-
-curl -d "GET user" http://localhost:8082
+curl http://localhost:8081/kv/user
 # Output: alice
 ```
 
 ### 4. Delete a key
 
 ```bash
-curl -d "DEL user" http://localhost:8080
-# Output: TRUE
+curl -X DELETE http://localhost:8080/kv/user
 ```
 
 ---

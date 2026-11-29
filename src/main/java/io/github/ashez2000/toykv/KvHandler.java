@@ -12,10 +12,21 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 
+/**
+ * HTTP API:
+ * <pre>
+ * GET    /kv/{key}   200 value | 404
+ * PUT    /kv/{key}   201 (body is the value)
+ * DELETE /kv/{key}   204 | 404
+ * GET    /ping       200 PONG
+ * </pre>
+ */
 public class KvHandler implements HttpHandler {
 
-    private final HttpClient http = HttpClient.newHttpClient();
+    private static final String KV_PREFIX = "/kv/";
+    private static final String REPLICATED_HEADER = "X-Replicated";
 
+    private final HttpClient http = HttpClient.newHttpClient();
     private final Store store = new Store();
     private final String[] peers;
 
@@ -25,76 +36,115 @@ public class KvHandler implements HttpHandler {
 
     @Override
     public void handle(HttpExchange exchange) throws IOException {
-        String body = new String(
-                exchange.getRequestBody().readAllBytes(),
-                StandardCharsets.UTF_8
-        );
+        try {
+            route(exchange);
+        } catch (Exception e) {
+            e.printStackTrace();
+            send(exchange, 500, "internal error");
+        } finally {
+            exchange.close();
+        }
+    }
 
-        boolean isReplicated = "true".equalsIgnoreCase(exchange.getRequestHeaders().getFirst("X-Replicated"));
+    private void route(HttpExchange exchange) throws IOException {
+        String method = exchange.getRequestMethod();
+        String path = exchange.getRequestURI().getPath();
 
-        String[] tokens = body.split(" ");
-        String cmd = tokens[0];
-        String response = "";
-
-        switch (cmd.toUpperCase()) {
-            case "GET" -> {
-                String key = tokens[1];
-                response = store.get(key).orElse("");
+        if (path.equals("/ping")) {
+            if (method.equals("GET")) {
+                send(exchange, 200, "PONG");
+            } else {
+                send(exchange, 405, "method not allowed");
             }
-            case "SET" -> {
-                String key = tokens[1];
-                String value = tokens[2];
-                store.set(key, value);
-
-                if (!isReplicated) {
-                    for (String peer : peers) {
-                        HttpRequest request = HttpRequest.newBuilder()
-                                .uri(URI.create(peer))
-                                .header("X-Replicated", "true")
-                                .POST(HttpRequest.BodyPublishers.ofString(body))
-                                .build();
-                        try {
-                            http.send(request, HttpResponse.BodyHandlers.ofString());
-                        } catch (InterruptedException e) {
-                            throw new RuntimeException(e);
-                        }
-                    }
-                }
-
-                response = "OK";
-            }
-            case "DEL" -> {
-                String key = tokens[1];
-                boolean ok = store.del(key);
-
-                if (!isReplicated) {
-                    for (String peer : peers) {
-                        HttpRequest request = HttpRequest.newBuilder()
-                                .uri(URI.create(peer))
-                                .header("X-Replicated", "true")
-                                .POST(HttpRequest.BodyPublishers.ofString(body))
-                                .build();
-                        try {
-                            http.send(request, HttpResponse.BodyHandlers.ofString());
-                        } catch (InterruptedException e) {
-                            throw new RuntimeException(e);
-                        }
-                    }
-                }
-
-                response = ok ? "TRUE" : "FALSE";
-            }
-            case "PING" -> {
-                response = "PONG";
-            }
-            default -> {
-                response = "ERROR: " + cmd + " not found";
-            }
+            return;
         }
 
-        exchange.sendResponseHeaders(200, response.length());
-        try (OutputStream os = exchange.getResponseBody()) {
-            os.write(response.getBytes());
+        if (!path.startsWith(KV_PREFIX) || path.length() == KV_PREFIX.length()) {
+            send(exchange, 404, "not found");
+            return;
+        }
+
+        String key = path.substring(KV_PREFIX.length());
+
+        switch (method) {
+            case "GET" -> handleGet(exchange, key);
+            case "PUT" -> handlePut(exchange, key);
+            case "DELETE" -> handleDelete(exchange, key);
+            default -> {
+                exchange.getResponseHeaders().set("Allow", "GET, PUT, DELETE");
+                send(exchange, 405, "method not allowed");
+            }
+        }
+    }
+
+    private void handleGet(HttpExchange exchange, String key) throws IOException {
+        store.get(key).ifPresentOrElse(
+                value -> sendUnchecked(exchange, 200, value),
+                () -> sendUnchecked(exchange, 404, "not found")
+        );
+    }
+
+    private void handlePut(HttpExchange exchange, String key) throws IOException {
+        String value = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        store.set(key, value);
+        replicate(exchange, "PUT", value);
+        send(exchange, 201, "");
+    }
+
+    private void handleDelete(HttpExchange exchange, String key) throws IOException {
+        boolean deleted = store.del(key);
+        if (deleted) {
+            replicate(exchange, "DELETE", null);
+            send(exchange, 204, "");
+        } else {
+            send(exchange, 404, "not found");
+        }
+    }
+
+    /** Forwards a write to all peers unless this request is itself a replica. */
+    private void replicate(HttpExchange exchange, String method, String body) {
+        if ("true".equalsIgnoreCase(exchange.getRequestHeaders().getFirst(REPLICATED_HEADER))) {
+            return;
+        }
+
+        String rawPath = exchange.getRequestURI().getRawPath();
+        HttpRequest.BodyPublisher publisher = body == null
+                ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofString(body);
+
+        for (String peer : peers) {
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(peer + rawPath))
+                    .header(REPLICATED_HEADER, "true")
+                    .method(method, publisher)
+                    .build();
+            try {
+                http.send(request, HttpResponse.BodyHandlers.discarding());
+            } catch (IOException e) {
+                System.err.println("replication to " + peer + " failed: " + e.getMessage());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
+    private static void send(HttpExchange exchange, int status, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        // -1 means "no response body"; 0 would mean chunked encoding
+        exchange.sendResponseHeaders(status, bytes.length == 0 ? -1 : bytes.length);
+        if (bytes.length > 0) {
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(bytes);
+            }
+        }
+    }
+
+    private static void sendUnchecked(HttpExchange exchange, int status, String body) {
+        try {
+            send(exchange, status, body);
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
         }
     }
 
