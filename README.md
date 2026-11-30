@@ -41,7 +41,9 @@ When a node receives a write request from an external client:
 
 Each node stores its data in `data/<port>/` (relative to the working directory) as numbered segment files (`000001.log`, ...). Every write appends a record to the active segment. An in-memory key directory maps each key to the segment and offset of its latest value, so a read is one disk read. On startup the node replays its segments to rebuild the key directory and discards a partially written record at the end of the last segment.
 
-Keys do not expire. Segment compaction is not implemented yet, so disk usage only grows.
+Compaction (`Bitcask.compact()`) rewrites the live records of all segments into one new segment and deletes the old files. It also writes a hint file (`NNNNNN.hint`) listing each key's location, which lets startup rebuild the key directory for that segment without reading its values. A missing or invalid hint is ignored and the segment is scanned instead. Nothing triggers compaction automatically yet.
+
+Keys do not expire.
 
 ---
 
