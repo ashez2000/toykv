@@ -1,0 +1,147 @@
+package io.github.ashez2000.toykv.storage;
+
+import java.io.EOFException;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Optional;
+
+/**
+ * One append-only data file, e.g. {@code data/000001.log}.
+ *
+ * <p>A segment is either writable (the active segment) or read-only (immutable, older segments).
+ * Reads use positional channel reads, so they are thread-safe and never move a shared cursor.
+ * {@link #append} and {@link #truncate} are synchronized, but callers such as {@code Bitcask}
+ * should still serialize writes themselves so the append offset and keydir update stay together.
+ */
+public final class Segment implements AutoCloseable {
+
+    private final int fileId;
+    private final Path path;
+    private final FileChannel channel;
+    private final boolean writable;
+    private volatile long size;
+
+    private Segment(int fileId, Path path, FileChannel channel, boolean writable) throws IOException {
+        this.fileId = fileId;
+        this.path = path;
+        this.channel = channel;
+        this.writable = writable;
+        this.size = channel.size();
+    }
+
+    /** File name for a segment id, zero-padded so names sort in id order. */
+    public static String fileName(int fileId) {
+        return String.format("%06d.log", fileId);
+    }
+
+    /**
+     * Opens the segment file for {@code fileId} inside {@code dir}.
+     *
+     * @param writable if true the file is created when missing and opened for appending;
+     *                 if false the file must already exist and is opened read-only.
+     *                 A writable segment appends at the end of the existing content
+     */
+    public static Segment open(Path dir, int fileId, boolean writable) throws IOException {
+        Path path = dir.resolve(fileName(fileId));
+        FileChannel channel = writable
+                // READ and APPEND cannot be combined, so append() writes at the tracked end offset.
+                ? FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)
+                : FileChannel.open(path, StandardOpenOption.READ);
+        try {
+            return new Segment(fileId, path, channel, writable);
+        } catch (IOException | RuntimeException e) {
+            channel.close();
+            throw e;
+        }
+    }
+
+    public int fileId() {
+        return fileId;
+    }
+
+    public Path path() {
+        return path;
+    }
+
+    public boolean isWritable() {
+        return writable;
+    }
+
+    /** Current file size in bytes, which is also the offset the next append will start at. */
+    public long size() {
+        return size;
+    }
+
+    /**
+     * Appends bytes to the end of the file.
+     *
+     * @return the offset at which the bytes were written
+     */
+    public synchronized long append(byte[] record) throws IOException {
+        requireWritable();
+        long offset = size;
+        ByteBuffer buf = ByteBuffer.wrap(record);
+        while (buf.hasRemaining()) {
+            channel.write(buf, offset + buf.position());
+        }
+        size = offset + record.length;
+        return offset;
+    }
+
+    /**
+     * Reads exactly {@code length} bytes starting at {@code offset}.
+     *
+     * @throws EOFException if the file ends before {@code length} bytes could be read
+     */
+    public byte[] read(long offset, int length) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocate(length);
+        while (buf.hasRemaining()) {
+            int n = channel.read(buf, offset + buf.position());
+            if (n < 0) {
+                throw new EOFException("segment " + path + " ended at " + (offset + buf.position())
+                        + ", expected " + length + " bytes from " + offset);
+            }
+        }
+        return buf.array();
+    }
+
+    /**
+     * Decodes the record starting at {@code offset}; empty at end of file or on a
+     * truncated/corrupt record. Used to scan a segment during recovery and compaction.
+     */
+    public Optional<RecordCodec.Decoded> readRecord(long offset) throws IOException {
+        return RecordCodec.decode(channel, offset);
+    }
+
+    /** Cuts the file to {@code newSize} bytes, dropping a torn tail found during recovery. */
+    public synchronized void truncate(long newSize) throws IOException {
+        requireWritable();
+        if (newSize < 0 || newSize > size) {
+            throw new IllegalArgumentException("cannot truncate to " + newSize + ", size is " + size);
+        }
+        channel.truncate(newSize);
+        size = newSize;
+    }
+
+    /** Flushes file content to disk. Metadata is not forced, which is enough for appended data. */
+    public void sync() throws IOException {
+        if (writable) {
+            channel.force(false);
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        channel.close();
+    }
+
+    private void requireWritable() {
+        if (!writable) {
+            throw new IllegalStateException("segment " + path + " is read-only");
+        }
+    }
+
+}
