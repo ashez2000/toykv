@@ -24,7 +24,9 @@ import java.util.stream.Stream;
  * <p>On startup the constructor replays all segments to rebuild the keydir. A torn record at the
  * end of the last segment is truncated away.
  *
- * <p>Not implemented yet: configurable sync policy (Step 8) and compaction (Step 9).
+ * <p>Every write is forced to disk before {@link #put} or {@link #delete} returns.
+ *
+ * <p>Not implemented yet: compaction (Step 9).
  */
 public final class Bitcask implements AutoCloseable {
 
@@ -157,6 +159,7 @@ public final class Bitcask implements AutoCloseable {
             long recordOffset = active.append(record);
             long valueOffset = recordOffset + RecordCodec.HEADER_SIZE + keyBytes.length;
             keyDir.put(key, new KeyDirEntry(active.fileId(), valueOffset, value.length, timestamp));
+            active.sync();
         }
     }
 
@@ -190,6 +193,7 @@ public final class Bitcask implements AutoCloseable {
             rollIfNeeded(record.length);
             active.append(record);
             keyDir.remove(key);
+            active.sync();
             return true;
         }
     }
