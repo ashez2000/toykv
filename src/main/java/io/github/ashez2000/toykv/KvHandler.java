@@ -11,6 +11,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.Optional;
 
 /**
  * HTTP API:
@@ -27,10 +28,11 @@ public class KvHandler implements HttpHandler {
     private static final String REPLICATED_HEADER = "X-Replicated";
 
     private final HttpClient http = HttpClient.newHttpClient();
-    private final Store store = new Store();
+    private final Store store;
     private final String[] peers;
 
-    public KvHandler(String[] peers) {
+    public KvHandler(Store store, String[] peers) {
+        this.store = store;
         this.peers = peers;
     }
 
@@ -78,10 +80,12 @@ public class KvHandler implements HttpHandler {
     }
 
     private void handleGet(HttpExchange exchange, String key) throws IOException {
-        store.get(key).ifPresentOrElse(
-                value -> sendUnchecked(exchange, 200, value),
-                () -> sendUnchecked(exchange, 404, "not found")
-        );
+        Optional<String> value = store.get(key);
+        if (value.isPresent()) {
+            send(exchange, 200, value.get());
+        } else {
+            send(exchange, 404, "not found");
+        }
     }
 
     private void handlePut(HttpExchange exchange, String key) throws IOException {
@@ -137,14 +141,6 @@ public class KvHandler implements HttpHandler {
             try (OutputStream os = exchange.getResponseBody()) {
                 os.write(bytes);
             }
-        }
-    }
-
-    private static void sendUnchecked(HttpExchange exchange, int status, String body) {
-        try {
-            send(exchange, status, body);
-        } catch (IOException e) {
-            throw new java.io.UncheckedIOException(e);
         }
     }
 

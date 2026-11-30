@@ -3,7 +3,7 @@
 [![Java 21](https://img.shields.io/badge/Java-21-orange.svg)](https://openjdk.org/projects/jdk/21/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A minimalist, toy distributed in-memory key-value store in Java 21 featuring peer-to-peer replication and TTL (Time-To-Live).
+A minimalist, toy key-value store in Java 21 with Bitcask-style disk persistence and peer-to-peer replication.
 
 ---
 
@@ -12,8 +12,8 @@ A minimalist, toy distributed in-memory key-value store in Java 21 featuring pee
 - **Zero External Dependencies**: Built entirely with Java 21 standard library features (`com.sun.net.httpserver`, `java.net.http.HttpClient`, and Records).
 - **Peer-to-Peer Replication**: Writes (`SET`) automatically replicate across cluster peers.
 - **Replication Loop Prevention**: Protects against distributed deadlocks and ping-pong forwarding loops via replication headers (`X-Replicated`).
-- **Time-To-Live (TTL)**: Key expiration with passive/lazy eviction on retrieval.
-- **Simple HTTP Interface**: Clean text-based command protocol over HTTP POST, easily queryable with `curl` or any HTTP client.
+- **Persistence**: Bitcask-style append-only segment files with an in-memory key directory. Data survives restarts.
+- **Simple HTTP Interface**: REST-style `GET`/`PUT`/`DELETE` on `/kv/{key}`, easily queryable with `curl` or any HTTP client.
 
 ---
 
@@ -30,19 +30,18 @@ When a node receives a write request from an external client:
 ```
  Client
    |
-   | (POST "SET key val")
+   | (PUT /kv/key)
    v
-[Node 8080] ----(POST with X-Replicated: true)----> [Node 8081]
+[Node 8080] ----(PUT with X-Replicated: true)----> [Node 8081]
      |
-     +----------(POST with X-Replicated: true)----> [Node 8082]
+     +----------(PUT with X-Replicated: true)----> [Node 8082]
 ```
 
-### Expiration (TTL)
+### Storage
 
-Items are stored with an expiration timestamp (30 seconds by default). When a `GET` operation is performed, the store verifies whether the key has expired:
+Each node stores its data in `data/<port>/` (relative to the working directory) as numbered segment files (`000001.log`, ...). Every write appends a record to the active segment. An in-memory key directory maps each key to the segment and offset of its latest value, so a read is one disk read. On startup the node replays its segments to rebuild the key directory and discards a partially written record at the end of the last segment.
 
-- If valid, the value is returned.
-- If expired, the item is removed from memory and an empty response is returned.
+Keys do not expire. Segment compaction is not implemented yet, so disk usage only grows.
 
 ---
 
