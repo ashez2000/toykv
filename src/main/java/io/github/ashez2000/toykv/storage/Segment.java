@@ -4,7 +4,9 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Optional;
 
@@ -19,7 +21,7 @@ import java.util.Optional;
 public final class Segment implements AutoCloseable {
 
     private final int fileId;
-    private final Path path;
+    private volatile Path path;
     private final FileChannel channel;
     private final boolean writable;
     private volatile long size;
@@ -45,7 +47,11 @@ public final class Segment implements AutoCloseable {
      *                 A writable segment appends at the end of the existing content
      */
     public static Segment open(Path dir, int fileId, boolean writable) throws IOException {
-        Path path = dir.resolve(fileName(fileId));
+        return openFile(dir.resolve(fileName(fileId)), fileId, writable);
+    }
+
+    /** Like {@link #open(Path, int, boolean)} but for an explicit file path, such as a merge temp file. */
+    public static Segment openFile(Path path, int fileId, boolean writable) throws IOException {
         FileChannel channel = writable
                 // READ and APPEND cannot be combined, so append() writes at the tracked end offset.
                 ? FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)
@@ -124,6 +130,15 @@ public final class Segment implements AutoCloseable {
         }
         channel.truncate(newSize);
         size = newSize;
+    }
+
+    /**
+     * Atomically renames the underlying file. The open channel stays valid, so reads and appends
+     * continue to work. Used when a compaction output is committed.
+     */
+    public synchronized void moveTo(Path target) throws IOException {
+        Files.move(path, target, StandardCopyOption.ATOMIC_MOVE);
+        path = target;
     }
 
     /** Flushes file content to disk. Metadata is not forced, which is enough for appended data. */
