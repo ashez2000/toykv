@@ -9,7 +9,7 @@ A minimalist, toy key-value store in Java 21 with Bitcask-style disk persistence
 
 ## Features
 
-- **Zero External Dependencies**: Built entirely with Java 21 standard library features (`com.sun.net.httpserver`, `java.net.http.HttpClient`, and Records).
+- **Minimal Dependencies**: Built on Java 21 standard library features (`com.sun.net.httpserver`, `java.net.http.HttpClient`, and Records). The only runtime dependencies are SLF4J and Logback for logging, bundled into a single fat JAR.
 - **Peer-to-Peer Replication**: Writes (`SET`) automatically replicate across cluster peers.
 - **Replication Loop Prevention**: Protects against distributed deadlocks and ping-pong forwarding loops via replication headers (`X-Replicated`).
 - **Persistence**: Bitcask-style append-only segment files with an in-memory key directory. Data survives restarts.
@@ -62,7 +62,7 @@ Build the executable JAR using Maven:
 mvn clean package
 ```
 
-The compiled JAR will be located at `target/toykv-1.0-SNAPSHOT.jar`.
+The build uses the Maven Shade plugin to produce a single executable fat JAR at `target/toykv-1.0-SNAPSHOT.jar`. It bundles all dependencies (SLF4J and Logback) and sets `io.github.ashez2000.toykv.App` as the main class, so it runs with `java -jar`.
 
 ---
 
@@ -71,7 +71,7 @@ The compiled JAR will be located at `target/toykv-1.0-SNAPSHOT.jar`.
 ### Single Node
 
 ```bash
-java -cp target/toykv-1.0-SNAPSHOT.jar io.github.ashez2000.toykv.App 8080
+java -jar target/toykv-1.0-SNAPSHOT.jar 8080
 ```
 
 ### Multi-Node Cluster
@@ -91,19 +91,19 @@ chmod +x start.sh
 
 ```bash
 # Node 1
-java -cp target/toykv-1.0-SNAPSHOT.jar io.github.ashez2000.toykv.App 8080 http://localhost:8081 http://localhost:8082
+java -jar target/toykv-1.0-SNAPSHOT.jar 8080 http://localhost:8081 http://localhost:8082
 
 # Node 2
-java -cp target/toykv-1.0-SNAPSHOT.jar io.github.ashez2000.toykv.App 8081 http://localhost:8080 http://localhost:8082
+java -jar target/toykv-1.0-SNAPSHOT.jar 8081 http://localhost:8080 http://localhost:8082
 
 # Node 3
-java -cp target/toykv-1.0-SNAPSHOT.jar io.github.ashez2000.toykv.App 8082 http://localhost:8080 http://localhost:8081
+java -jar target/toykv-1.0-SNAPSHOT.jar 8082 http://localhost:8080 http://localhost:8081
 ```
 
 ### Stopping the Cluster
 
 ```bash
-pkill -f 'io.github.ashez2000.toykv.App'
+pkill -f toykv-1.0-SNAPSHOT.jar
 ```
 
 ---
