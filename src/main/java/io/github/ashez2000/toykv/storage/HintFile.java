@@ -1,5 +1,8 @@
 package io.github.ashez2000.toykv.storage;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.BufferedOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -33,6 +36,8 @@ import java.util.zip.CheckedOutputStream;
  * corrupt or outdated hint, and the caller then scans the data file instead.
  */
 public final class HintFile {
+
+    private static final Logger log = LoggerFactory.getLogger(HintFile.class);
 
     private static final int FOOTER_SIZE = 4 + 8 + 4;
     private static final int ENTRY_HEADER_SIZE = 8 + 4 + 8 + 4;
@@ -74,6 +79,7 @@ public final class HintFile {
             tail.flush();
             channel.force(true);
         }
+        log.debug("Wrote hint {} items={} dataSize={}", file, items.size(), dataSize);
     }
 
     /**
@@ -87,15 +93,18 @@ public final class HintFile {
         try {
             bytes = Files.readAllBytes(file);
         } catch (NoSuchFileException e) {
+            log.debug("No hint file {}", file);
             return Optional.empty();
         } catch (IOException e) {
-            System.err.println("recovery: cannot read hint " + file + ": " + e.getMessage());
+            log.warn("Recovery: cannot read hint {}", file, e);
             return Optional.empty();
         }
 
         Optional<List<Item>> items = parse(bytes, expectedDataSize);
         if (items.isEmpty()) {
-            System.err.println("recovery: ignoring invalid or outdated hint " + file);
+            log.warn("Recovery: ignoring invalid or outdated hint {}", file);
+        } else {
+            log.debug("Read hint {} with {} item(s)", file, items.get().size());
         }
         return items;
     }

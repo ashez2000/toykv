@@ -1,5 +1,8 @@
 package io.github.ashez2000.toykv.storage;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -18,6 +21,8 @@ import java.util.zip.CRC32;
  * All integers are big-endian.
  */
 public final class RecordCodec {
+
+    private static final Logger log = LoggerFactory.getLogger(RecordCodec.class);
 
     /** Size of the fixed header: crc (4) + timestamp (8) + keyLen (4) + valLen (4) + flags (1). */
     public static final int HEADER_SIZE = 4 + 8 + 4 + 4 + 1;
@@ -73,6 +78,7 @@ public final class RecordCodec {
 
         ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
         if (!readFully(channel, header, offset)) {
+            log.debug("Truncated record header at offset {}", offset);
             return Optional.empty();
         }
         header.flip();
@@ -86,15 +92,19 @@ public final class RecordCodec {
         // Validate lengths against the file size before allocating, so a corrupt header
         // cannot trigger a huge allocation.
         if (keyLen < 0 || valLen < 0) {
+            log.debug("Invalid record lengths at offset {}: keyLen={} valLen={}", offset, keyLen, valLen);
             return Optional.empty();
         }
         long bodyLen = (long) keyLen + valLen;
         if (bodyLen > fileSize - offset - HEADER_SIZE) {
+            log.debug("Truncated record body at offset {}: needs {} bytes, {} available",
+                    offset, bodyLen, fileSize - offset - HEADER_SIZE);
             return Optional.empty();
         }
 
         ByteBuffer body = ByteBuffer.allocate((int) bodyLen);
         if (!readFully(channel, body, offset + HEADER_SIZE)) {
+            log.debug("Unexpected end of file reading record body at offset {}", offset);
             return Optional.empty();
         }
 
@@ -102,6 +112,8 @@ public final class RecordCodec {
         crc.update(header.array(), CRC_SIZE, HEADER_SIZE - CRC_SIZE);
         crc.update(body.array(), 0, body.capacity());
         if ((int) crc.getValue() != storedCrc) {
+            log.warn("CRC mismatch for record at offset {}: stored={} computed={}",
+                    offset, Integer.toHexString(storedCrc), Integer.toHexString((int) crc.getValue()));
             return Optional.empty();
         }
 

@@ -1,5 +1,8 @@
 package io.github.ashez2000.toykv.storage;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -19,6 +22,8 @@ import java.util.Optional;
  * should still serialize writes themselves so the append offset and keydir update stay together.
  */
 public final class Segment implements AutoCloseable {
+
+    private static final Logger log = LoggerFactory.getLogger(Segment.class);
 
     private final int fileId;
     private volatile Path path;
@@ -57,8 +62,11 @@ public final class Segment implements AutoCloseable {
                 ? FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)
                 : FileChannel.open(path, StandardOpenOption.READ);
         try {
-            return new Segment(fileId, path, channel, writable);
+            Segment segment = new Segment(fileId, path, channel, writable);
+            log.debug("Opened segment id={} path={} writable={} size={}", fileId, path, writable, segment.size);
+            return segment;
         } catch (IOException | RuntimeException e) {
+            log.error("Failed to initialise segment id={} path={}", fileId, path, e);
             channel.close();
             throw e;
         }
@@ -128,6 +136,7 @@ public final class Segment implements AutoCloseable {
         if (newSize < 0 || newSize > size) {
             throw new IllegalArgumentException("cannot truncate to " + newSize + ", size is " + size);
         }
+        log.info("Truncating segment {} from {} to {} bytes", fileId, size, newSize);
         channel.truncate(newSize);
         size = newSize;
     }
@@ -138,6 +147,7 @@ public final class Segment implements AutoCloseable {
      */
     public synchronized void moveTo(Path target) throws IOException {
         Files.move(path, target, StandardCopyOption.ATOMIC_MOVE);
+        log.debug("Moved segment {} from {} to {}", fileId, path, target);
         path = target;
     }
 
@@ -150,6 +160,7 @@ public final class Segment implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        log.debug("Closing segment {} ({})", fileId, path);
         channel.close();
     }
 

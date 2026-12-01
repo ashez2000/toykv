@@ -1,5 +1,8 @@
 package io.github.ashez2000.toykv.storage;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.IOException;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
@@ -40,6 +43,8 @@ import java.util.stream.Stream;
  */
 public final class Bitcask implements AutoCloseable {
 
+    private static final Logger log = LoggerFactory.getLogger(Bitcask.class);
+
     public static final long DEFAULT_MAX_SEGMENT_BYTES = 64L * 1024 * 1024;
 
     private static final Pattern SEGMENT_NAME = Pattern.compile("(\\d{1,9})\\.log");
@@ -73,15 +78,21 @@ public final class Bitcask implements AutoCloseable {
         this.dir = dir;
         this.maxSegmentBytes = maxSegmentBytes;
 
+        log.info("Opening store dir={} maxSegmentBytes={}", dir, maxSegmentBytes);
+        long startNanos = System.nanoTime();
         Files.createDirectories(dir);
         try {
             finishInterruptedCompaction();
             removeOrphanedHints();
             this.active = recover();
         } catch (IOException | RuntimeException e) {
+            log.error("Failed to open store dir={}, releasing opened segments", dir, e);
             closeQuietly();
             throw e;
         }
+        log.info("Store opened dir={} segments={} keys={} activeSegment={} activeBytes={} tookMs={}",
+                dir, segments.size(), keyDir.size(), active.fileId(), active.size(),
+                (System.nanoTime() - startNanos) / 1_000_000);
     }
 
     /**
@@ -91,9 +102,11 @@ public final class Bitcask implements AutoCloseable {
     private Segment recover() throws IOException {
         List<Integer> ids = listSegmentIds();
         if (ids.isEmpty()) {
+            log.info("No segments found in {}, creating the first one", dir);
             return openSegment(1);
         }
 
+        log.info("Recovering {} segment(s): {}", ids.size(), ids);
         int lastId = ids.get(ids.size() - 1);
         for (int id : ids) {
             boolean isLast = id == lastId;
@@ -102,7 +115,10 @@ public final class Bitcask implements AutoCloseable {
             // The last segment is always scanned: it may end in a torn record that needs truncating.
             // Older segments can use their hint file when it is valid, which skips reading the data file.
             if (isLast || !loadHint(segment)) {
+                log.debug("Scanning segment {} ({} bytes, last={})", id, segment.size(), isLast);
                 scan(segment, isLast);
+            } else {
+                log.debug("Segment {} loaded from hint file", id);
             }
         }
         return segments.get(lastId);
@@ -113,8 +129,10 @@ public final class Bitcask implements AutoCloseable {
         Optional<List<HintFile.Item>> items = HintFile.read(
                 dir.resolve(HintFile.fileName(segment.fileId())), segment.size());
         if (items.isEmpty()) {
+            log.debug("No usable hint for segment {}, falling back to a data scan", segment.fileId());
             return false;
         }
+        log.debug("Loading {} key(s) from hint of segment {}", items.get().size(), segment.fileId());
         for (HintFile.Item item : items.get()) {
             KeyDirEntry existing = keyDir.get(item.key());
             // Same rule as scan(): keep the keydir's entry if it is newer.
@@ -129,11 +147,13 @@ public final class Bitcask implements AutoCloseable {
     /** Replays one segment into the keydir. */
     private void scan(Segment segment, boolean isLast) throws IOException {
         long offset = 0;
+        long records = 0;
         while (true) {
             Optional<RecordCodec.Decoded> next = segment.readRecord(offset);
             if (next.isEmpty()) {
                 break;
             }
+            records++;
             RecordCodec.Decoded record = next.get();
             Entry entry = record.entry();
             KeyDirEntry existing = keyDir.get(entry.key());
@@ -148,17 +168,17 @@ public final class Bitcask implements AutoCloseable {
             }
             offset = record.nextOffset();
         }
+        log.debug("Scanned segment {}: {} record(s), valid up to offset {} of {}",
+                segment.fileId(), records, offset, segment.size());
 
         if (offset < segment.size()) {
             long bad = segment.size() - offset;
             if (isLast) {
                 // Torn write from a crash: cut it off so new appends don't land after garbage.
-                System.err.println("recovery: truncating " + bad + " unreadable bytes at offset " + offset
-                        + " of " + segment.path());
+                log.warn("Recovery: truncating {} unreadable bytes at offset {} of {}", bad, offset, segment.path());
                 segment.truncate(offset);
             } else {
-                System.err.println("recovery: ignoring " + bad + " unreadable bytes at offset " + offset
-                        + " of " + segment.path());
+                log.warn("Recovery: ignoring {} unreadable bytes at offset {} of {}", bad, offset, segment.path());
             }
         }
     }
@@ -182,8 +202,9 @@ public final class Bitcask implements AutoCloseable {
         for (Segment s : segments.values()) {
             try {
                 s.close();
-            } catch (IOException ignored) {
+            } catch (IOException e) {
                 // already failing; nothing useful to do
+                log.debug("Ignoring failure while closing segment {} after startup error", s.fileId(), e);
             }
         }
     }
@@ -203,6 +224,8 @@ public final class Bitcask implements AutoCloseable {
             long valueOffset = recordOffset + RecordCodec.HEADER_SIZE + keyBytes.length;
             keyDir.put(key, new KeyDirEntry(active.fileId(), valueOffset, value.length, timestamp));
             active.sync();
+            log.debug("put key={} segment={} valueOffset={} valueSize={}",
+                    key, active.fileId(), valueOffset, value.length);
         }
     }
 
@@ -211,6 +234,7 @@ public final class Bitcask implements AutoCloseable {
         Objects.requireNonNull(key, "key");
         KeyDirEntry loc = keyDir.get(key);
         if (loc == null) {
+            log.debug("get key={} miss", key);
             return Optional.empty();
         }
         while (true) {
@@ -219,18 +243,29 @@ public final class Bitcask implements AutoCloseable {
                 if (segment == null) {
                     throw new ClosedChannelException();
                 }
-                return Optional.of(segment.read(loc.valueOffset(), loc.valueSize()));
+                byte[] value = segment.read(loc.valueOffset(), loc.valueSize());
+                log.debug("get key={} hit segment={} valueOffset={} valueSize={}",
+                        key, loc.fileId(), loc.valueOffset(), loc.valueSize());
+                return Optional.of(value);
             } catch (ClosedChannelException e) {
                 // A compaction may have moved this key and closed its old segment between our keydir
                 // lookup and the read. If the keydir entry changed, read from the new location.
                 KeyDirEntry current = keyDir.get(key);
                 if (current == null) {
+                    log.debug("get key={} deleted while reading segment {}", key, loc.fileId());
                     return Optional.empty();
                 }
                 if (current.equals(loc)) {
+                    log.error("get key={} failed: segment {} is unavailable and the keydir is unchanged",
+                            key, loc.fileId(), e);
                     throw new IOException("segment " + loc.fileId() + " is unavailable for key " + key, e);
                 }
+                log.debug("get key={} retrying: moved from segment {} to {}", key, loc.fileId(), current.fileId());
                 loc = current;
+            } catch (IOException e) {
+                log.error("get key={} failed reading segment={} offset={} size={}",
+                        key, loc.fileId(), loc.valueOffset(), loc.valueSize(), e);
+                throw e;
             }
         }
     }
@@ -245,6 +280,7 @@ public final class Bitcask implements AutoCloseable {
         synchronized (writeLock) {
             ensureOpen();
             if (!keyDir.containsKey(key)) {
+                log.debug("delete key={} ignored: key not found", key);
                 return false;
             }
             byte[] record = RecordCodec.encode(new Entry(key, new byte[0], System.currentTimeMillis(), true));
@@ -252,6 +288,7 @@ public final class Bitcask implements AutoCloseable {
             active.append(record);
             keyDir.remove(key);
             active.sync();
+            log.debug("delete key={} wrote tombstone to segment={}", key, active.fileId());
             return true;
         }
     }
@@ -269,19 +306,23 @@ public final class Bitcask implements AutoCloseable {
         closing = true;
         synchronized (writeLock) {
             if (closed) {
+                log.debug("close() called on an already closed store");
                 return;
             }
+            log.info("Closing store dir={} segments={} keys={}", dir, segments.size(), keyDir.size());
             closed = true;
             IOException failure = null;
             try {
                 active.sync();
             } catch (IOException e) {
+                log.error("Failed to sync active segment {} on close", active.fileId(), e);
                 failure = e;
             }
             for (Segment s : segments.values()) {
                 try {
                     s.close();
                 } catch (IOException e) {
+                    log.error("Failed to close segment {}", s.fileId(), e);
                     if (failure == null) {
                         failure = e;
                     } else {
@@ -292,6 +333,7 @@ public final class Bitcask implements AutoCloseable {
             if (failure != null) {
                 throw failure;
             }
+            log.info("Store closed dir={}", dir);
         }
     }
 
@@ -310,9 +352,17 @@ public final class Bitcask implements AutoCloseable {
      * @return the number of bytes reclaimed; 0 if there was nothing to compact or the store was closed
      */
     public long compact() throws IOException {
+        log.debug("Compaction requested, waiting for the compaction lock");
         compactionLock.lock();
         try {
-            return runCompaction();
+            long startNanos = System.nanoTime();
+            long reclaimed = runCompaction();
+            log.info("Compaction finished reclaimedBytes={} tookMs={}",
+                    reclaimed, (System.nanoTime() - startNanos) / 1_000_000);
+            return reclaimed;
+        } catch (IOException | RuntimeException e) {
+            log.error("Compaction failed", e);
+            throw e;
         } finally {
             compactionLock.unlock();
         }
@@ -339,9 +389,12 @@ public final class Bitcask implements AutoCloseable {
                     .toList();
             inputBytes = inputs.stream().mapToLong(Segment::size).sum();
             if (inputBytes == 0) {
+                log.info("Compaction skipped: nothing to compact");
                 return 0;
             }
             mergeId = oldActive.fileId() + 1;
+            log.info("Compaction started inputSegments={} inputBytes={} mergeId={} newActiveSegment={}",
+                    inputs.size(), inputBytes, mergeId, oldActive.fileId() + 2);
             Path tmp = dir.resolve(MERGE_TMP);
             Files.deleteIfExists(tmp);
             merged = Segment.openFile(tmp, mergeId, true);
@@ -358,26 +411,31 @@ public final class Bitcask implements AutoCloseable {
             // Phase 2 (no lock): copy live records. The inputs are immutable, so this is safe.
             List<Relocation> moved = copyLiveRecords(inputs, merged, mergeId);
             merged.sync();
+            log.debug("Compaction copied {} live record(s), mergedBytes={}", moved.size(), merged.size());
             writeHint(mergeId, moved, merged.size());
 
             // Phase 3 (write lock): commit, repoint the keydir, drop the old segments.
             synchronized (writeLock) {
                 if (closed) {
+                    log.info("Compaction abandoned: store was closed before commit");
                     return 0;
                 }
                 merged.moveTo(dir.resolve(mergeFileName(mergeId))); // commit point
                 committed = true;
+                log.debug("Compaction committed as {}", mergeFileName(mergeId));
                 syncDir(dir);
                 install(inputs, merged, mergeId, moved);
                 return inputBytes - merged.size();
             }
         } catch (IOException e) {
             if (closing) {
+                log.info("Compaction aborted because the store is closing: {}", e.getMessage());
                 return 0; // close() closed the files under us; nothing was committed
             }
             throw e;
         } finally {
             if (!committed) {
+                log.debug("Compaction did not commit, discarding temporary files for mergeId={}", mergeId);
                 discard(merged);
                 deleteQuietly(dir.resolve(HintFile.fileName(mergeId)));
             }
@@ -397,8 +455,10 @@ public final class Bitcask implements AutoCloseable {
             }
             HintFile.write(tmp, items, dataSize);
             Files.move(tmp, dir.resolve(HintFile.fileName(mergeId)), StandardCopyOption.ATOMIC_MOVE);
+            log.debug("Wrote hint file {} with {} item(s)", HintFile.fileName(mergeId), items.size());
         } catch (IOException e) {
-            System.err.println("compaction: could not write hint file: " + e.getMessage());
+            log.warn("Compaction: could not write hint file for segment {}, startup will scan the data file instead",
+                    mergeId, e);
             deleteQuietly(tmp);
         }
     }
@@ -406,8 +466,9 @@ public final class Bitcask implements AutoCloseable {
     private static void deleteQuietly(Path path) {
         try {
             Files.deleteIfExists(path);
-        } catch (IOException ignored) {
+        } catch (IOException e) {
             // best effort; leftovers are cleaned up on startup
+            log.debug("Could not delete {}, it will be cleaned up on startup", path, e);
         }
     }
 
@@ -469,29 +530,32 @@ public final class Bitcask implements AutoCloseable {
                 Files.deleteIfExists(input.path());
                 Files.deleteIfExists(dir.resolve(HintFile.fileName(input.fileId())));
             } catch (IOException e) {
-                System.err.println("compaction: could not remove " + input.path() + ": " + e.getMessage());
+                log.error("Compaction: could not remove old segment {}", input.path(), e);
             }
         }
+        log.debug("Compaction removed {} old segment(s), repointed {} key(s)", inputs.size(), moved.size());
 
         try {
             merged.moveTo(dir.resolve(Segment.fileName(mergeId)));
             syncDir(dir);
         } catch (IOException e) {
-            System.err.println("compaction: could not rename " + merged.path() + ": " + e.getMessage()
-                    + " (it will be finished on the next startup)");
+            log.warn("Compaction: could not rename {} to a .log file, the next startup will finish it",
+                    merged.path(), e);
         }
     }
 
     private static void discard(Segment merged) {
         try {
             merged.close();
-        } catch (IOException ignored) {
+        } catch (IOException e) {
             // best effort
+            log.debug("Could not close discarded merge segment {}", merged.path(), e);
         }
         try {
             Files.deleteIfExists(merged.path());
-        } catch (IOException ignored) {
+        } catch (IOException e) {
             // a leftover merge.tmp is removed on startup
+            log.debug("Could not delete discarded merge file {}", merged.path(), e);
         }
     }
 
@@ -502,8 +566,12 @@ public final class Bitcask implements AutoCloseable {
      * renamed to {@code NNNNNN.log}.
      */
     private void finishInterruptedCompaction() throws IOException {
-        Files.deleteIfExists(dir.resolve(MERGE_TMP));
-        Files.deleteIfExists(dir.resolve(HINT_TMP));
+        if (Files.deleteIfExists(dir.resolve(MERGE_TMP))) {
+            log.warn("Recovery: discarded incomplete compaction output {}", MERGE_TMP);
+        }
+        if (Files.deleteIfExists(dir.resolve(HINT_TMP))) {
+            log.warn("Recovery: discarded incomplete hint file {}", HINT_TMP);
+        }
 
         List<Integer> mergeIds = new ArrayList<>();
         try (Stream<Path> files = Files.list(dir)) {
@@ -517,9 +585,10 @@ public final class Bitcask implements AutoCloseable {
         Collections.sort(mergeIds);
 
         for (int mergeId : mergeIds) {
-            System.err.println("recovery: finishing interrupted compaction " + mergeFileName(mergeId));
+            log.warn("Recovery: finishing interrupted compaction {}", mergeFileName(mergeId));
             for (int id : listSegmentIds()) {
                 if (id < mergeId) {
+                    log.info("Recovery: deleting segment {} replaced by merge {}", id, mergeId);
                     Files.deleteIfExists(dir.resolve(Segment.fileName(id)));
                     Files.deleteIfExists(dir.resolve(HintFile.fileName(id)));
                 }
@@ -543,6 +612,7 @@ public final class Bitcask implements AutoCloseable {
             });
         }
         for (Path orphan : orphans) {
+            log.info("Recovery: removing orphaned hint file {}", orphan.getFileName());
             Files.deleteIfExists(orphan);
         }
     }
@@ -555,8 +625,9 @@ public final class Bitcask implements AutoCloseable {
     private static void syncDir(Path dir) {
         try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
             channel.force(true);
-        } catch (IOException ignored) {
+        } catch (IOException e) {
             // best effort
+            log.debug("Could not fsync directory {}", dir, e);
         }
     }
 
@@ -565,6 +636,8 @@ public final class Bitcask implements AutoCloseable {
         // A record larger than the limit still goes into an empty segment instead of rolling forever.
         if (active.size() > 0 && active.size() + recordLength > maxSegmentBytes) {
             active.sync();
+            log.info("Rolling segment {} ({} bytes, limit {}) to segment {}",
+                    active.fileId(), active.size(), maxSegmentBytes, active.fileId() + 1);
             // The old segment stays open (and registered) so reads of its keys keep working.
             active = openSegment(active.fileId() + 1);
         }
@@ -573,6 +646,7 @@ public final class Bitcask implements AutoCloseable {
     private Segment openSegment(int fileId) throws IOException {
         Segment segment = Segment.open(dir, fileId, true);
         segments.put(fileId, segment);
+        log.debug("Opened writable segment {}", fileId);
         return segment;
     }
 
