@@ -94,9 +94,6 @@ In the constructor:
 - Make `Store` delegate to `Bitcask`: `get` converts `Optional<byte[]>` to `Optional<String>` (UTF-8), `set` and `del` pass through.
 - Take a data directory in `Store`'s constructor. Your cluster has three nodes on one machine, so use a per-node directory such as `data/8080`. Pass it from `App` using the port.
 - Add a shutdown hook in `App` that calls `store.close()`.
-- **TTL decision:** your current `Store` expires keys after 30 seconds, which conflicts with a persistent store. Choose one of these:
-  - Drop TTL.
-  - Add an `expiresAt` field to the record format and check it on read. Expired entries are then dropped during compaction.
 
 ## Step 8: Choose a durability policy
 

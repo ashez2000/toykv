@@ -43,8 +43,6 @@ Each node stores its data in `data/<port>/` (relative to the working directory) 
 
 Compaction (`Bitcask.compact()`) rewrites the live records of all segments into one new segment and deletes the old files. It also writes a hint file (`NNNNNN.hint`) listing each key's location, which lets startup rebuild the key directory for that segment without reading its values. A missing or invalid hint is ignored and the segment is scanned instead. Nothing triggers compaction automatically yet.
 
-Keys do not expire.
-
 ---
 
 ## Prerequisites
