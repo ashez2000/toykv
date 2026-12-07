@@ -1,15 +1,15 @@
 # ToyKV
 
-[![Java 21](https://img.shields.io/badge/Java-21-orange.svg)](https://openjdk.org/projects/jdk/21/)
+[![Java 25](https://img.shields.io/badge/Java-25-orange.svg)](https://openjdk.org/projects/jdk/25/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A minimalist, toy key-value store in Java 21 with Bitcask-style disk persistence and peer-to-peer replication.
+A minimalist, toy key-value store in Java 25 with Bitcask-style disk persistence and peer-to-peer replication.
 
 ---
 
 ## Features
 
-- **Minimal Dependencies**: Built on Java 21 standard library features (`com.sun.net.httpserver`, `java.net.http.HttpClient`, and Records). The only runtime dependencies are SLF4J and Logback for logging, bundled into a single fat JAR.
+- **Minimal Dependencies**: Built on Java 25 standard library features (`com.sun.net.httpserver`, `java.net.http.HttpClient`, and Records). The only runtime dependencies are SLF4J and Logback for logging, bundled into a single fat JAR.
 - **Peer-to-Peer Replication**: Writes (`SET`) automatically replicate across cluster peers.
 - **Replication Loop Prevention**: Protects against distributed deadlocks and ping-pong forwarding loops via replication headers (`X-Replicated`).
 - **Persistence**: Bitcask-style append-only segment files with an in-memory key directory. Data survives restarts.
@@ -47,7 +47,7 @@ Compaction (`Bitcask.compact()`) rewrites the live records of all segments into 
 
 ## Prerequisites
 
-- **Java 21** or later
+- **Java 25** or later
 - **Maven 3.8+**
 
 ---

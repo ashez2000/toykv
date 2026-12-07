@@ -21,7 +21,7 @@ You will keep coming back to these files.
 | `KvHandler` | HTTP handlers. Logs every request and replicates to peers. |
 | `App` | Starts the HTTP server on virtual threads. |
 
-Environment: Java 21, Maven, Linux. Log level comes from `TOYKV_LOG_LEVEL`. Data is in `data/<port>/`.
+Environment: Java 25, Maven, Linux. Log level comes from `TOYKV_LOG_LEVEL`. Data is in `data/<port>/`.
 
 ## Contents
 
@@ -456,7 +456,7 @@ jfr print --events jdk.ExecutionSample /tmp/run1.jfr | head
 
 ### Step 5.7: GC logs
 
-**Concept:** GC pauses and allocation rate affect latency. G1 is the default in Java 21.
+**Concept:** GC pauses and allocation rate affect latency. G1 is the default in Java 25.
 
 **Do:** add `-Xlog:gc*:file=/tmp/gc.log:time,uptime`. Read young collections per minute and the worst pause. Repeat with a smaller and a larger `-Xmx`.
 
@@ -529,10 +529,10 @@ Run during W2, then W1. Expect one `pread64` per GET, and one `pwrite64` plus on
 
 ### Step 6.6: Virtual thread pinning (hypothesis)
 
-**Concept:** in Java 21, a virtual thread that blocks inside `synchronized` pins its carrier thread. `Bitcask.put` does disk I/O inside `synchronized`, and handlers run on virtual threads.
+**Concept:** in Java 21, a virtual thread that blocks inside `synchronized` pins its carrier thread. Since JDK 24 (JEP 491) this no longer happens for `synchronized`, so on Java 25 you should expect no pinning from `Bitcask.put`, which does disk I/O inside `synchronized` while handlers run on virtual threads. Pinning can still occur for native frames and some class initialization.
 
 **Do:**
-1. Run with `-Djdk.tracePinnedThreads=full` under W1.
+1. Run under W1 and record JFR; `jdk.tracePinnedThreads` was removed in JDK 24, so use the `jdk.VirtualThreadPinned` event.
 2. `jfr print --events jdk.VirtualThreadPinned /tmp/run.jfr`
 3. Run with `-Djdk.virtualThreadScheduler.parallelism=2` and see whether GETs stall behind PUTs.
 
@@ -686,7 +686,7 @@ Next step:
 
 | When | Tool |
 | :--- | :--- |
-| Part 1 | JDK 21, IntelliJ IDEA, `xxd` |
+| Part 1 | JDK 25, IntelliJ IDEA, `xxd` |
 | Part 2 | `jcmd`, `jstack`, `jdb`, VisualVM, Eclipse MAT |
 | Part 3 | `wrk` / `oha` / `hey`, `iostat`, `pidstat` |
 | Part 4 | JMH |
@@ -698,7 +698,7 @@ For async-profiler CPU mode with kernel frames on Linux, run `sudo sysctl kernel
 
 ## References
 
-- JDK tools: `jcmd`, `jfr`, `jstat`, `jdb` (JDK 21 documentation)
+- JDK tools: `jcmd`, `jfr`, `jstat`, `jdb` (JDK 25 documentation)
 - async-profiler: https://github.com/async-profiler/async-profiler
 - JMH: https://github.com/openjdk/jmh (see `jmh-samples`)
 - jcstress: https://github.com/openjdk/jcstress
