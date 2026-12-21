@@ -3,39 +3,19 @@
 [![Java 25](https://img.shields.io/badge/Java-25-orange.svg)](https://openjdk.org/projects/jdk/25/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A minimalist, toy key-value store in Java 25 with Bitcask-style disk persistence and peer-to-peer replication.
+A minimalist, toy key-value store in Java 25 with Bitcask-style disk persistence.
 
 ---
 
 ## Features
 
-- **Minimal Dependencies**: Built on Java 25 standard library features (`com.sun.net.httpserver`, `java.net.http.HttpClient`, and Records). The only runtime dependencies are SLF4J and Logback for logging, bundled into a single fat JAR.
-- **Peer-to-Peer Replication**: Writes (`SET`) automatically replicate across cluster peers.
-- **Replication Loop Prevention**: Protects against distributed deadlocks and ping-pong forwarding loops via replication headers (`X-Replicated`).
+- **Minimal Dependencies**: Built on Java 25 standard library features (`com.sun.net.httpserver` and Records). The only runtime dependencies are SLF4J and Logback for logging, bundled into a single fat JAR.
 - **Persistence**: Bitcask-style append-only segment files with an in-memory key directory. Data survives restarts.
 - **Simple HTTP Interface**: REST-style `GET`/`PUT`/`DELETE` on `/kv/{key}`, easily queryable with `curl` or any HTTP client.
 
 ---
 
 ## Architecture & How It Works
-
-### Replication Flow
-
-When a node receives a write request from an external client:
-
-1. It applies the write to its local store.
-2. It forwards the request to all configured peers with an `X-Replicated: true` header.
-3. Peer nodes apply the write locally but do not propagate it further, avoiding infinite replication loops.
-
-```
- Client
-   |
-   | (PUT /kv/key)
-   v
-[Node 8080] ----(PUT with X-Replicated: true)----> [Node 8081]
-     |
-     +----------(PUT with X-Replicated: true)----> [Node 8082]
-```
 
 ### Storage
 
@@ -66,43 +46,12 @@ The build uses the Maven Shade plugin to produce a single executable fat JAR at 
 
 ## Running
 
-### Single Node
+The node takes its port as the only argument.
 
 ```bash
 java -jar target/toykv-1.0-SNAPSHOT.jar 8080
 ```
 
-### Multi-Node Cluster
-
-Each node takes its port as the first argument, followed by URLs of its peer nodes.
-
-#### Option 1: Using `start.sh` (Convenience Script)
-
-Run a 3-node local cluster (`8080`, `8081`, `8082`):
-
-```bash
-chmod +x start.sh
-./start.sh
-```
-
-#### Option 2: Running nodes manually
-
-```bash
-# Node 1
-java -jar target/toykv-1.0-SNAPSHOT.jar 8080 http://localhost:8081 http://localhost:8082
-
-# Node 2
-java -jar target/toykv-1.0-SNAPSHOT.jar 8081 http://localhost:8080 http://localhost:8082
-
-# Node 3
-java -jar target/toykv-1.0-SNAPSHOT.jar 8082 http://localhost:8080 http://localhost:8081
-```
-
-### Stopping the Cluster
-
-```bash
-pkill -f toykv-1.0-SNAPSHOT.jar
-```
 
 ---
 
@@ -114,8 +63,8 @@ ToyKV exposes a REST-style HTTP API. The key is in the path and the value is the
 | :------- | :------------ | :-------------------------------------------- | :-------------------------------- |
 | `GET`    | `/ping`       | Health check                                  | `200 PONG`                        |
 | `GET`    | `/kv/{key}`   | Fetch a value                                 | `200 <value>` or `404`            |
-| `PUT`    | `/kv/{key}`   | Store the request body and replicate to peers | `201`                             |
-| `DELETE` | `/kv/{key}`   | Delete a key and replicate to peers           | `204` or `404` if the key is absent |
+| `PUT`    | `/kv/{key}`   | Store the request body              | `201`                             |
+| `DELETE` | `/kv/{key}`   | Delete a key                                  | `204` or `404` if the key is absent |
 
 ---
 
@@ -128,16 +77,16 @@ curl http://localhost:8080/ping
 # Output: PONG
 ```
 
-### 2. Set a key on Node 8080
+### 2. Set a key
 
 ```bash
 curl -X PUT -d "alice" http://localhost:8080/kv/user
 ```
 
-### 3. Read the replicated key from Node 8081 or 8082
+### 3. Read the key
 
 ```bash
-curl http://localhost:8081/kv/user
+curl http://localhost:8080/kv/user
 # Output: alice
 ```
 
