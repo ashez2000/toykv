@@ -21,7 +21,7 @@ A minimalist, toy key-value store in Java 25 with Bitcask-style disk persistence
 
 Each node stores its data in `data/<port>/` (relative to the working directory) as numbered segment files (`000001.log`, ...). Every write appends a record to the active segment. An in-memory key directory maps each key to the segment and offset of its latest value, so a read is one disk read. Records carry no timestamp or version. On startup the node replays its segments in id order, so the last record for a key wins, to rebuild the key directory, and discards a partially written record at the end of the last segment.
 
-Compaction (`Bitcask.compact()`) rewrites the live records of all segments into one new segment and deletes the old files. Startup scans every segment to rebuild the key directory. Nothing triggers compaction automatically yet.
+Compaction (`Bitcask.compact()`) rewrites the live records of all segments into one new segment and deletes the old files. Startup scans every segment to rebuild the key directory. Compaction holds the store lock, so reads and writes wait while it runs. Nothing triggers compaction automatically yet.
 
 ---
 

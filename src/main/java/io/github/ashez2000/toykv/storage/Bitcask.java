@@ -4,7 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.nio.channels.ClosedChannelException;
+
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -14,14 +14,13 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -29,8 +28,9 @@ import java.util.stream.Stream;
 /**
  * Bitcask-style key/value store: append-only segment files plus an in-memory keydir.
  *
- * <p>Writes ({@link #put}, {@link #delete}) are serialized by a lock. Reads ({@link #get}) take no
- * lock: they look up the keydir and do one positional read on the segment it points to.
+ * <p>One read-write lock guards the store. Reads ({@link #get}) share the read lock: they look up
+ * the keydir and do one positional read on the segment it points to. Writes ({@link #put},
+ * {@link #delete}) and {@link #compact()} take the write lock.
  *
  * <p>On startup the constructor replays all segments to rebuild the keydir. A torn record at the
  * end of the last segment is truncated away.
@@ -38,7 +38,7 @@ import java.util.stream.Stream;
  * <p>Every write is forced to disk before {@link #put} or {@link #delete} returns.
  *
  * <p>{@link #compact()} rewrites the live records of all existing segments into one new segment and
- * deletes the old files. Reads and writes continue while it copies data.
+ * deletes the old files. Reads and writes wait while it runs.
  */
 public final class Bitcask implements AutoCloseable {
 
@@ -56,13 +56,9 @@ public final class Bitcask implements AutoCloseable {
     private final long maxSegmentBytes;
     private final Map<Integer, Segment> segments = new ConcurrentHashMap<>();
     private final Map<String, KeyDirEntry> keyDir = new ConcurrentHashMap<>();
-    private final Object writeLock = new Object();
-
-    private final ReentrantLock compactionLock = new ReentrantLock(); // one compaction at a time
-
-    private Segment active; // guarded by writeLock for writes; reads use the segments map
-    private boolean closed; // guarded by writeLock
-    private volatile boolean closing; // set at the start of close() so a running compaction stops early
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    private Segment active; // changed only under the write lock
+    private boolean closed; // changed only under the write lock
 
     public Bitcask(Path dir) throws IOException {
         this(dir, DEFAULT_MAX_SEGMENT_BYTES);
@@ -184,7 +180,8 @@ public final class Bitcask implements AutoCloseable {
         byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
         byte[] record = RecordCodec.encode(new Entry(key, value, false));
 
-        synchronized (writeLock) {
+        lock.writeLock().lock();
+        try {
             ensureOpen();
             rollIfNeeded(record.length);
             long recordOffset = active.append(record);
@@ -193,47 +190,31 @@ public final class Bitcask implements AutoCloseable {
             active.sync();
             log.debug("put key={} segment={} valueOffset={} valueSize={}",
                     key, active.fileId(), valueOffset, value.length);
+        } finally {
+            lock.writeLock().unlock();
         }
     }
 
     /** Returns the current value for {@code key}, or empty if it is absent or deleted. */
     public Optional<byte[]> get(String key) throws IOException {
         Objects.requireNonNull(key, "key");
-        KeyDirEntry loc = keyDir.get(key);
-        if (loc == null) {
-            log.debug("get key={} miss", key);
-            return Optional.empty();
-        }
-        while (true) {
-            Segment segment = segments.get(loc.fileId());
-            try {
-                if (segment == null) {
-                    throw new ClosedChannelException();
-                }
-                byte[] value = segment.read(loc.valueOffset(), loc.valueSize());
-                log.debug("get key={} hit segment={} valueOffset={} valueSize={}",
-                        key, loc.fileId(), loc.valueOffset(), loc.valueSize());
-                return Optional.of(value);
-            } catch (ClosedChannelException e) {
-                // A compaction may have moved this key and closed its old segment between our keydir
-                // lookup and the read. If the keydir entry changed, read from the new location.
-                KeyDirEntry current = keyDir.get(key);
-                if (current == null) {
-                    log.debug("get key={} deleted while reading segment {}", key, loc.fileId());
-                    return Optional.empty();
-                }
-                if (current.equals(loc)) {
-                    log.error("get key={} failed: segment {} is unavailable and the keydir is unchanged",
-                            key, loc.fileId(), e);
-                    throw new IOException("segment " + loc.fileId() + " is unavailable for key " + key, e);
-                }
-                log.debug("get key={} retrying: moved from segment {} to {}", key, loc.fileId(), current.fileId());
-                loc = current;
-            } catch (IOException e) {
-                log.error("get key={} failed reading segment={} offset={} size={}",
-                        key, loc.fileId(), loc.valueOffset(), loc.valueSize(), e);
-                throw e;
+        lock.readLock().lock();
+        try {
+            KeyDirEntry loc = keyDir.get(key);
+            if (loc == null) {
+                log.debug("get key={} miss", key);
+                return Optional.empty();
             }
+            Segment segment = segments.get(loc.fileId());
+            if (segment == null) {
+                throw new IOException("segment " + loc.fileId() + " is unavailable for key " + key);
+            }
+            byte[] value = segment.read(loc.valueOffset(), loc.valueSize());
+            log.debug("get key={} hit segment={} valueOffset={} valueSize={}",
+                    key, loc.fileId(), loc.valueOffset(), loc.valueSize());
+            return Optional.of(value);
+        } finally {
+            lock.readLock().unlock();
         }
     }
 
@@ -244,7 +225,8 @@ public final class Bitcask implements AutoCloseable {
      */
     public boolean delete(String key) throws IOException {
         Objects.requireNonNull(key, "key");
-        synchronized (writeLock) {
+        lock.writeLock().lock();
+        try {
             ensureOpen();
             if (!keyDir.containsKey(key)) {
                 log.debug("delete key={} ignored: key not found", key);
@@ -257,6 +239,8 @@ public final class Bitcask implements AutoCloseable {
             active.sync();
             log.debug("delete key={} wrote tombstone to segment={}", key, active.fileId());
             return true;
+        } finally {
+            lock.writeLock().unlock();
         }
     }
 
@@ -270,8 +254,8 @@ public final class Bitcask implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        closing = true;
-        synchronized (writeLock) {
+        lock.writeLock().lock();
+        try {
             if (closed) {
                 log.debug("close() called on an already closed store");
                 return;
@@ -301,6 +285,8 @@ public final class Bitcask implements AutoCloseable {
                 throw failure;
             }
             log.info("Store closed dir={}", dir);
+        } finally {
+            lock.writeLock().unlock();
         }
     }
 
@@ -308,19 +294,17 @@ public final class Bitcask implements AutoCloseable {
      * Compacts the store: copies the live records of every existing segment into one new segment
      * and deletes the old files, dropping overwritten values, deleted keys and tombstones.
      *
-     * <p>Writes made while it runs go to a new active segment and are left untouched. Reads and
-     * writes are only blocked briefly at the start and at the end.
+     * <p>Holds the write lock for the whole run, so reads and writes wait until it finishes.
      *
      * <p>Crash safety: the output is written to {@code merge.tmp} and synced, then renamed to
      * {@code NNNNNN.merge}. That rename is the commit point. On startup, a leftover
      * {@code merge.tmp} is deleted, and a {@code .merge} file is finished by deleting the segments
      * it replaces and renaming it to {@code .log}.
      *
-     * @return the number of bytes reclaimed; 0 if there was nothing to compact or the store was closed
+     * @return the number of bytes reclaimed; 0 if there was nothing to compact
      */
     public long compact() throws IOException {
-        log.debug("Compaction requested, waiting for the compaction lock");
-        compactionLock.lock();
+        lock.writeLock().lock();
         try {
             long startNanos = System.nanoTime();
             long reclaimed = runCompaction();
@@ -331,74 +315,40 @@ public final class Bitcask implements AutoCloseable {
             log.error("Compaction failed", e);
             throw e;
         } finally {
-            compactionLock.unlock();
+            lock.writeLock().unlock();
         }
     }
 
-    private record Relocation(String key, KeyDirEntry from, KeyDirEntry to) {
-    }
-
+    /** Runs with the write lock held. */
     private long runCompaction() throws IOException {
-        List<Segment> inputs;
-        long inputBytes;
-        int mergeId;
-        Segment merged;
-
-        // Phase 1 (write lock): freeze the current segments by starting a fresh active segment.
-        // The output gets the id between the old active segment and the new one, so ids still
-        // sort in write order and the output never collides with an input's id.
-        synchronized (writeLock) {
-            ensureOpen();
-            Segment oldActive = active;
-            inputs = segments.values().stream()
-                    .filter(s -> s.fileId() <= oldActive.fileId())
-                    .sorted(Comparator.comparingInt(Segment::fileId))
-                    .toList();
-            inputBytes = inputs.stream().mapToLong(Segment::size).sum();
-            if (inputBytes == 0) {
-                log.info("Compaction skipped: nothing to compact");
-                return 0;
-            }
-            mergeId = oldActive.fileId() + 1;
-            log.info("Compaction started inputSegments={} inputBytes={} mergeId={} newActiveSegment={}",
-                    inputs.size(), inputBytes, mergeId, oldActive.fileId() + 2);
-            Path tmp = dir.resolve(MERGE_TMP);
-            Files.deleteIfExists(tmp);
-            merged = Segment.openFile(tmp, mergeId, true);
-            try {
-                active = openSegment(oldActive.fileId() + 2);
-            } catch (IOException | RuntimeException e) {
-                discard(merged);
-                throw e;
-            }
+        ensureOpen();
+        List<Segment> inputs = segments.values().stream()
+                .sorted(Comparator.comparingInt(Segment::fileId))
+                .toList();
+        long inputBytes = inputs.stream().mapToLong(Segment::size).sum();
+        if (inputBytes == 0) {
+            log.info("Compaction skipped: nothing to compact");
+            return 0;
         }
-
+        // The output gets the id after the old active segment and the new active segment the one
+        // after that, so ids still sort in write order.
+        int mergeId = active.fileId() + 1;
+        log.info("Compaction started inputSegments={} inputBytes={} mergeId={}", inputs.size(), inputBytes, mergeId);
+        Path tmp = dir.resolve(MERGE_TMP);
+        Files.deleteIfExists(tmp);
+        Segment merged = Segment.openFile(tmp, mergeId, true);
         boolean committed = false;
         try {
-            // Phase 2 (no lock): copy live records. The inputs are immutable, so this is safe.
-            List<Relocation> moved = copyLiveRecords(inputs, merged, mergeId);
+            Map<String, KeyDirEntry> moved = copyLiveRecords(inputs, merged, mergeId);
             merged.sync();
             log.debug("Compaction copied {} live record(s), mergedBytes={}", moved.size(), merged.size());
-
-            // Phase 3 (write lock): commit, repoint the keydir, drop the old segments.
-            synchronized (writeLock) {
-                if (closed) {
-                    log.info("Compaction abandoned: store was closed before commit");
-                    return 0;
-                }
-                merged.moveTo(dir.resolve(mergeFileName(mergeId))); // commit point
-                committed = true;
-                log.debug("Compaction committed as {}", mergeFileName(mergeId));
-                syncDir(dir);
-                install(inputs, merged, mergeId, moved);
-                return inputBytes - merged.size();
-            }
-        } catch (IOException e) {
-            if (closing) {
-                log.info("Compaction aborted because the store is closing: {}", e.getMessage());
-                return 0; // close() closed the files under us; nothing was committed
-            }
-            throw e;
+            Segment newActive = openSegment(mergeId + 1);
+            merged.moveTo(dir.resolve(mergeFileName(mergeId))); // commit point
+            committed = true;
+            syncDir(dir);
+            install(inputs, merged, mergeId, moved);
+            active = newActive;
+            return inputBytes - merged.size();
         } finally {
             if (!committed) {
                 log.debug("Compaction did not commit, discarding temporary files for mergeId={}", mergeId);
@@ -407,15 +357,13 @@ public final class Bitcask implements AutoCloseable {
         }
     }
 
-    /** Appends every record that the keydir still points at to {@code merged}. */
-    private List<Relocation> copyLiveRecords(List<Segment> inputs, Segment merged, int mergeId) throws IOException {
-        List<Relocation> moved = new ArrayList<>();
+    /** Appends every record that the keydir still points at to {@code merged}; returns the new locations. */
+    private Map<String, KeyDirEntry> copyLiveRecords(List<Segment> inputs, Segment merged, int mergeId)
+            throws IOException {
+        Map<String, KeyDirEntry> moved = new HashMap<>();
         for (Segment input : inputs) {
             long offset = 0;
             while (true) {
-                if (closing) {
-                    throw new IOException("store is closing");
-                }
                 Optional<RecordCodec.Decoded> next = input.readRecord(offset);
                 if (next.isEmpty()) {
                     break;
@@ -426,38 +374,28 @@ public final class Bitcask implements AutoCloseable {
                 if (entry.isDeleted()) {
                     continue;
                 }
-
                 // Live only if the keydir points at this exact record.
                 KeyDirEntry current = keyDir.get(entry.key());
                 if (current == null || current.fileId() != input.fileId()
                         || current.valueOffset() != record.valueOffset()) {
                     continue;
                 }
-
                 int keyLength = entry.key().getBytes(StandardCharsets.UTF_8).length;
                 long recordOffset = merged.append(RecordCodec.encode(entry));
                 long valueOffset = recordOffset + RecordCodec.HEADER_SIZE + keyLength;
-                moved.add(new Relocation(entry.key(), current,
-                        new KeyDirEntry(mergeId, valueOffset, entry.value().length)));
+                moved.put(entry.key(), new KeyDirEntry(mergeId, valueOffset, entry.value().length));
             }
         }
         return moved;
     }
 
     /**
-     * Switches the store over to the committed merge file. Runs under the write lock after the
-     * commit point, so failures are logged and left for the next startup to finish.
+     * Switches the store over to the committed merge file. Runs after the commit point, so failures
+     * are logged and left for the next startup to finish.
      */
-    private void install(List<Segment> inputs, Segment merged, int mergeId, List<Relocation> moved) {
+    private void install(List<Segment> inputs, Segment merged, int mergeId, Map<String, KeyDirEntry> moved) {
         segments.put(mergeId, merged);
-
-        // Only repoint keys that were not overwritten or deleted while we were copying.
-        // A stale copy left in the merge file is harmless: the newer record sits in a later segment.
-        for (Relocation r : moved) {
-            keyDir.replace(r.key(), r.from(), r.to());
-        }
-
-        // Readers holding an old location retry via the keydir (see get()).
+        keyDir.putAll(moved);
         for (Segment input : inputs) {
             segments.remove(input.fileId());
             try {
@@ -468,7 +406,6 @@ public final class Bitcask implements AutoCloseable {
             }
         }
         log.debug("Compaction removed {} old segment(s), repointed {} key(s)", inputs.size(), moved.size());
-
         try {
             merged.moveTo(dir.resolve(Segment.fileName(mergeId)));
             syncDir(dir);
