@@ -160,7 +160,6 @@ class BitcaskTest {
             assertEquals("ok", str(db.get("after")));
         }
 
-        assertFalse(fileNames(".hint").isEmpty(), "compaction should leave a hint file");
         assertTrue(fileNames(".merge").isEmpty());
         assertFalse(Files.exists(dir.resolve("merge.tmp")));
 
@@ -181,24 +180,6 @@ class BitcaskTest {
     }
 
     @Test
-    void invalidHintFallsBackToScanningDataFile() throws IOException {
-        try (Bitcask db = new Bitcask(dir)) {
-            db.put("a", bytes("1"));
-            db.put("a", bytes("2"));
-            db.compact();
-            db.put("b", bytes("3")); // lives in a later segment so the merged segment is not "last"
-        }
-        for (String hint : fileNames(".hint")) {
-            Files.write(dir.resolve(hint), new byte[]{9, 9, 9}); // too short / bad CRC
-        }
-
-        try (Bitcask db = new Bitcask(dir)) {
-            assertEquals("2", str(db.get("a")));
-            assertEquals("3", str(db.get("b")));
-        }
-    }
-
-    @Test
     void leftoverMergeTmpIsDiscardedOnStartup() throws IOException {
         try (Bitcask db = new Bitcask(dir)) {
             db.put("a", bytes("1"));
@@ -209,20 +190,6 @@ class BitcaskTest {
             assertEquals("1", str(db.get("a")));
         }
         assertFalse(Files.exists(dir.resolve("merge.tmp")));
-    }
-
-    @Test
-    void orphanedHintIsRemovedOnStartup() throws IOException {
-        try (Bitcask db = new Bitcask(dir)) {
-            db.put("a", bytes("1"));
-        }
-        Path orphan = dir.resolve(HintFile.fileName(42));
-        Files.write(orphan, new byte[]{1});
-
-        try (Bitcask db = new Bitcask(dir)) {
-            assertEquals("1", str(db.get("a")));
-        }
-        assertFalse(Files.exists(orphan));
     }
 
     @Test

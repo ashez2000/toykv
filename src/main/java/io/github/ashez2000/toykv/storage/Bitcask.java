@@ -38,8 +38,7 @@ import java.util.stream.Stream;
  * <p>Every write is forced to disk before {@link #put} or {@link #delete} returns.
  *
  * <p>{@link #compact()} rewrites the live records of all existing segments into one new segment and
- * deletes the old files. Reads and writes continue while it copies data. It also writes a hint
- * file ({@code NNNNNN.hint}) for the new segment so startup can skip reading that segment's data.
+ * deletes the old files. Reads and writes continue while it copies data.
  */
 public final class Bitcask implements AutoCloseable {
 
@@ -52,8 +51,6 @@ public final class Bitcask implements AutoCloseable {
     private static final Pattern MERGE_NAME = Pattern.compile("(\\d{1,9})\\.merge");
     /** A compaction output still being written; discarded on startup. */
     private static final String MERGE_TMP = "merge.tmp";
-    private static final String HINT_TMP = "merge.hint.tmp";
-    private static final Pattern HINT_NAME = Pattern.compile("(\\d{1,9})\\.hint");
 
     private final Path dir;
     private final long maxSegmentBytes;
@@ -83,7 +80,6 @@ public final class Bitcask implements AutoCloseable {
         Files.createDirectories(dir);
         try {
             finishInterruptedCompaction();
-            removeOrphanedHints();
             this.active = recover();
         } catch (IOException | RuntimeException e) {
             log.error("Failed to open store dir={}, releasing opened segments", dir, e);
@@ -112,32 +108,11 @@ public final class Bitcask implements AutoCloseable {
             boolean isLast = id == lastId;
             Segment segment = Segment.open(dir, id, isLast);
             segments.put(id, segment);
-            // The last segment is always scanned: it may end in a torn record that needs truncating.
-            // Older segments can use their hint file when it is valid, which skips reading the data file.
-            if (isLast || !loadHint(segment)) {
-                log.debug("Scanning segment {} ({} bytes, last={})", id, segment.size(), isLast);
-                scan(segment, isLast);
-            } else {
-                log.debug("Segment {} loaded from hint file", id);
-            }
+            // The last segment may end in a torn record that needs truncating.
+            log.debug("Scanning segment {} ({} bytes, last={})", id, segment.size(), isLast);
+            scan(segment, isLast);
         }
         return segments.get(lastId);
-    }
-
-    /** Fills the keydir from the segment's hint file. Returns false if there is no usable hint. */
-    private boolean loadHint(Segment segment) {
-        Optional<List<HintFile.Item>> items = HintFile.read(
-                dir.resolve(HintFile.fileName(segment.fileId())), segment.size());
-        if (items.isEmpty()) {
-            log.debug("No usable hint for segment {}, falling back to a data scan", segment.fileId());
-            return false;
-        }
-        log.debug("Loading {} key(s) from hint of segment {}", items.get().size(), segment.fileId());
-        for (HintFile.Item item : items.get()) {
-            // Segments are loaded in id order, so a later record overrides an earlier one.
-            keyDir.put(item.key(), new KeyDirEntry(segment.fileId(), item.valueOffset(), item.valueSize()));
-        }
-        return true;
     }
 
     /** Replays one segment into the keydir. */
@@ -404,7 +379,6 @@ public final class Bitcask implements AutoCloseable {
             List<Relocation> moved = copyLiveRecords(inputs, merged, mergeId);
             merged.sync();
             log.debug("Compaction copied {} live record(s), mergedBytes={}", moved.size(), merged.size());
-            writeHint(mergeId, moved, merged.size());
 
             // Phase 3 (write lock): commit, repoint the keydir, drop the old segments.
             synchronized (writeLock) {
@@ -429,38 +403,7 @@ public final class Bitcask implements AutoCloseable {
             if (!committed) {
                 log.debug("Compaction did not commit, discarding temporary files for mergeId={}", mergeId);
                 discard(merged);
-                deleteQuietly(dir.resolve(HintFile.fileName(mergeId)));
             }
-        }
-    }
-
-    /**
-     * Writes the hint file for the merge output. The hint is only an optimization, so a failure is
-     * logged and the compaction continues without it.
-     */
-    private void writeHint(int mergeId, List<Relocation> moved, long dataSize) {
-        Path tmp = dir.resolve(HINT_TMP);
-        try {
-            List<HintFile.Item> items = new ArrayList<>(moved.size());
-            for (Relocation r : moved) {
-                items.add(new HintFile.Item(r.key(), r.to().valueOffset(), r.to().valueSize()));
-            }
-            HintFile.write(tmp, items, dataSize);
-            Files.move(tmp, dir.resolve(HintFile.fileName(mergeId)), StandardCopyOption.ATOMIC_MOVE);
-            log.debug("Wrote hint file {} with {} item(s)", HintFile.fileName(mergeId), items.size());
-        } catch (IOException e) {
-            log.warn("Compaction: could not write hint file for segment {}, startup will scan the data file instead",
-                    mergeId, e);
-            deleteQuietly(tmp);
-        }
-    }
-
-    private static void deleteQuietly(Path path) {
-        try {
-            Files.deleteIfExists(path);
-        } catch (IOException e) {
-            // best effort; leftovers are cleaned up on startup
-            log.debug("Could not delete {}, it will be cleaned up on startup", path, e);
         }
     }
 
@@ -520,7 +463,6 @@ public final class Bitcask implements AutoCloseable {
             try {
                 input.close();
                 Files.deleteIfExists(input.path());
-                Files.deleteIfExists(dir.resolve(HintFile.fileName(input.fileId())));
             } catch (IOException e) {
                 log.error("Compaction: could not remove old segment {}", input.path(), e);
             }
@@ -561,9 +503,6 @@ public final class Bitcask implements AutoCloseable {
         if (Files.deleteIfExists(dir.resolve(MERGE_TMP))) {
             log.warn("Recovery: discarded incomplete compaction output {}", MERGE_TMP);
         }
-        if (Files.deleteIfExists(dir.resolve(HINT_TMP))) {
-            log.warn("Recovery: discarded incomplete hint file {}", HINT_TMP);
-        }
 
         List<Integer> mergeIds = new ArrayList<>();
         try (Stream<Path> files = Files.list(dir)) {
@@ -582,30 +521,11 @@ public final class Bitcask implements AutoCloseable {
                 if (id < mergeId) {
                     log.info("Recovery: deleting segment {} replaced by merge {}", id, mergeId);
                     Files.deleteIfExists(dir.resolve(Segment.fileName(id)));
-                    Files.deleteIfExists(dir.resolve(HintFile.fileName(id)));
                 }
             }
             Files.move(dir.resolve(mergeFileName(mergeId)), dir.resolve(Segment.fileName(mergeId)),
                     StandardCopyOption.ATOMIC_MOVE);
             syncDir(dir);
-        }
-    }
-
-    /** Deletes hint files whose segment no longer exists, e.g. left by a compaction that never committed. */
-    private void removeOrphanedHints() throws IOException {
-        Set<Integer> segmentIds = new HashSet<>(listSegmentIds());
-        List<Path> orphans = new ArrayList<>();
-        try (Stream<Path> files = Files.list(dir)) {
-            files.forEach(p -> {
-                Matcher m = HINT_NAME.matcher(p.getFileName().toString());
-                if (m.matches() && !segmentIds.contains(Integer.parseInt(m.group(1)))) {
-                    orphans.add(p);
-                }
-            });
-        }
-        for (Path orphan : orphans) {
-            log.info("Recovery: removing orphaned hint file {}", orphan.getFileName());
-            Files.deleteIfExists(orphan);
         }
     }
 

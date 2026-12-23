@@ -19,13 +19,13 @@ Work through the tasks in order. Each task leaves the tests green. The suggested
   - `Bitcask.put` and `delete` write version `0` for now. Old data directories become unreadable, so delete them.
   - Commit: `Add version to record format`
 
-- [ ] **2. Store the version in the keydir and hint file**
-  - Add `version` to `KeyDirEntry` and to `HintFile.Item` (entries and the on-disk layout).
-  - Compaction copies the version through to the merged segment and the hint.
-  - Commit: `Carry version through keydir and hint file`
+- [ ] **2. Store the version in the keydir**
+  - Add `version` to `KeyDirEntry` and set it during recovery.
+  - Compaction copies the version through to the merged segment.
+  - Commit: `Carry version through keydir`
 
 - [ ] **3. Add a logical version counter**
-  - Add an `AtomicLong`-style counter in `Bitcask`. Recovery sets it to the highest version seen in the segments and hints.
+  - Add an `AtomicLong`-style counter in `Bitcask`. Recovery sets it to the highest version seen in the segments.
   - `put` and `delete` take the next version under `writeLock` and write it to the record.
   - Test that the counter survives close and reopen.
   - Commit: `Add logical version counter`

@@ -115,11 +115,7 @@ Run it from a background thread or on demand:
 
 For crash safety, write the merge output under a temporary name and rename it into place only after it is fully written and synced. Delete leftover temp files on startup.
 
-## Step 10: Add optional hint files
-
-During compaction, write a `.hint` file next to each merged segment. It holds `(key, valueOffset, valueSize)` for each record, without the values. At startup, load the hint file instead of scanning the whole data file. Skip this until the basic version works.
-
-## Step 11: Test
+## Step 10: Test
 
 Cover these cases:
 
@@ -141,7 +137,6 @@ Cover these cases:
 6. Delete and tombstones
 7. Wire into `Store` and `App`
 8. Compaction
-9. Hint files
 
 You'll have a working persistent store after step 7.
 
