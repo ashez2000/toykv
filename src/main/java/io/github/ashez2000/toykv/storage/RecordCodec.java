@@ -14,7 +14,7 @@ import java.util.zip.CRC32;
  * Encodes and decodes Bitcask records.
  *
  * <pre>
- * | crc32 (4) | timestamp (8) | keyLen (4) | valLen (4) | flags (1) | key | value |
+ * | crc32 (4) | keyLen (4) | valLen (4) | flags (1) | key | value |
  * </pre>
  *
  * The CRC covers every byte after the CRC field. {@code flags} bit 0 marks a tombstone.
@@ -24,8 +24,8 @@ public final class RecordCodec {
 
     private static final Logger log = LoggerFactory.getLogger(RecordCodec.class);
 
-    /** Size of the fixed header: crc (4) + timestamp (8) + keyLen (4) + valLen (4) + flags (1). */
-    public static final int HEADER_SIZE = 4 + 8 + 4 + 4 + 1;
+    /** Size of the fixed header: crc (4) + keyLen (4) + valLen (4) + flags (1). */
+    public static final int HEADER_SIZE = 4 + 4 + 4 + 1;
 
     private static final int CRC_SIZE = 4;
     private static final byte FLAG_TOMBSTONE = 0x01;
@@ -49,7 +49,6 @@ public final class RecordCodec {
 
         ByteBuffer buf = ByteBuffer.allocate(HEADER_SIZE + key.length + value.length);
         buf.position(CRC_SIZE); // leave room for the CRC
-        buf.putLong(entry.timestamp());
         buf.putInt(key.length);
         buf.putInt(value.length);
         buf.put(entry.isDeleted() ? FLAG_TOMBSTONE : 0);
@@ -84,7 +83,6 @@ public final class RecordCodec {
         header.flip();
 
         int storedCrc = header.getInt();
-        long timestamp = header.getLong();
         int keyLen = header.getInt();
         int valLen = header.getInt();
         byte flags = header.get();
@@ -124,7 +122,7 @@ public final class RecordCodec {
 
         long valueOffset = offset + HEADER_SIZE + keyLen;
         long nextOffset = offset + HEADER_SIZE + bodyLen;
-        return Optional.of(new Decoded(new Entry(key, value, timestamp, deleted), valueOffset, nextOffset));
+        return Optional.of(new Decoded(new Entry(key, value, deleted), valueOffset, nextOffset));
     }
 
     /** Positional read that fills the buffer; returns false if EOF is hit first. */

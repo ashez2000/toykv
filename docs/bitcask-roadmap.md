@@ -5,7 +5,7 @@ Your `Store` is an in-memory `ConcurrentHashMap`, and `KvHandler` only calls `ge
 ## How Bitcask works
 
 - Data lives in append-only **segment files**. Only one file, the *active* file, is written to. Older files are immutable.
-- An in-memory **keydir** maps each key to `(fileId, valueOffset, valueSize, timestamp)`.
+- An in-memory **keydir** maps each key to `(fileId, valueOffset, valueSize)`.
 - A write appends a record to the active file and updates the keydir.
 - A read looks up the keydir and does one disk seek to read the value.
 - A delete appends a **tombstone** record and removes the key from the keydir.
@@ -17,12 +17,12 @@ Your `Store` is an in-memory `ConcurrentHashMap`, and `KvHandler` only calls `ge
 Use a fixed header followed by the key and value bytes:
 
 ```
-| crc32 (4) | timestamp (8) | keyLen (4) | valLen (4) | flags (1) | key | value |
+| crc32 (4) | keyLen (4) | valLen (4) | flags (1) | key | value |
 ```
 
 - `crc32` covers everything after it. It lets you detect a torn write at the end of a file after a crash.
 - `flags` has a tombstone bit. Alternatively, use `valLen = -1` for a tombstone.
-- Your existing `Entry(key, byte[] value, long timestamp, boolean isDeleted)` already matches this record. Reuse it.
+- Your existing `Entry(key, byte[] value, boolean isDeleted)` already matches this record. Reuse it.
 
 ## Step 2: Write a record codec
 
@@ -36,7 +36,7 @@ Unit-test the round-trip before going further.
 ## Step 3: Add the keydir type
 
 ```java
-record KeyDirEntry(int fileId, long valueOffset, int valueSize, long timestamp) {}
+record KeyDirEntry(int fileId, long valueOffset, int valueSize) {}
 ```
 
 Keep `Map<String, KeyDirEntry> keyDir = new ConcurrentHashMap<>()`.
@@ -85,7 +85,7 @@ In the constructor:
 1. List `*.log` files in `dir` and sort them by id.
 2. For each file, scan records from offset 0:
    - If the record is a tombstone, `keyDir.remove(key)`.
-   - Otherwise, `keyDir.put(key, new KeyDirEntry(...))`. Apply it only if the record's timestamp is at least the existing one.
+   - Otherwise, `keyDir.put(key, new KeyDirEntry(...))`. Segments are scanned in id order, so the last record wins.
 3. If a record fails its CRC or is truncated, stop reading that file. If it's the last file, **truncate it to the last good offset** so new appends don't land after garbage.
 4. Open the highest-numbered segment as the active one. If there are no files, create `000001.log`.
 
@@ -117,7 +117,7 @@ For crash safety, write the merge output under a temporary name and rename it in
 
 ## Step 10: Add optional hint files
 
-During compaction, write a `.hint` file next to each merged segment. It holds `(key, valueOffset, valueSize, timestamp)` for each record, without the values. At startup, load the hint file instead of scanning the whole data file. Skip this until the basic version works.
+During compaction, write a `.hint` file next to each merged segment. It holds `(key, valueOffset, valueSize)` for each record, without the values. At startup, load the hint file instead of scanning the whole data file. Skip this until the basic version works.
 
 ## Step 11: Test
 

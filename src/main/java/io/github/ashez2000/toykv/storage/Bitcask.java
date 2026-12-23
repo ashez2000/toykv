@@ -134,12 +134,8 @@ public final class Bitcask implements AutoCloseable {
         }
         log.debug("Loading {} key(s) from hint of segment {}", items.get().size(), segment.fileId());
         for (HintFile.Item item : items.get()) {
-            KeyDirEntry existing = keyDir.get(item.key());
-            // Same rule as scan(): keep the keydir's entry if it is newer.
-            if (existing == null || existing.timestamp() <= item.timestamp()) {
-                keyDir.put(item.key(), new KeyDirEntry(
-                        segment.fileId(), item.valueOffset(), item.valueSize(), item.timestamp()));
-            }
+            // Segments are loaded in id order, so a later record overrides an earlier one.
+            keyDir.put(item.key(), new KeyDirEntry(segment.fileId(), item.valueOffset(), item.valueSize()));
         }
         return true;
     }
@@ -156,15 +152,12 @@ public final class Bitcask implements AutoCloseable {
             records++;
             RecordCodec.Decoded record = next.get();
             Entry entry = record.entry();
-            KeyDirEntry existing = keyDir.get(entry.key());
-            // Apply a record unless the keydir already holds a newer one for the key.
-            if (existing == null || existing.timestamp() <= entry.timestamp()) {
-                if (entry.isDeleted()) {
-                    keyDir.remove(entry.key());
-                } else {
-                    keyDir.put(entry.key(), new KeyDirEntry(
-                            segment.fileId(), record.valueOffset(), entry.value().length, entry.timestamp()));
-                }
+            // Segments are scanned in id order and records in offset order, so the last record wins.
+            if (entry.isDeleted()) {
+                keyDir.remove(entry.key());
+            } else {
+                keyDir.put(entry.key(), new KeyDirEntry(
+                        segment.fileId(), record.valueOffset(), entry.value().length));
             }
             offset = record.nextOffset();
         }
@@ -214,15 +207,14 @@ public final class Bitcask implements AutoCloseable {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(value, "value");
         byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
-        long timestamp = System.currentTimeMillis();
-        byte[] record = RecordCodec.encode(new Entry(key, value, timestamp, false));
+        byte[] record = RecordCodec.encode(new Entry(key, value, false));
 
         synchronized (writeLock) {
             ensureOpen();
             rollIfNeeded(record.length);
             long recordOffset = active.append(record);
             long valueOffset = recordOffset + RecordCodec.HEADER_SIZE + keyBytes.length;
-            keyDir.put(key, new KeyDirEntry(active.fileId(), valueOffset, value.length, timestamp));
+            keyDir.put(key, new KeyDirEntry(active.fileId(), valueOffset, value.length));
             active.sync();
             log.debug("put key={} segment={} valueOffset={} valueSize={}",
                     key, active.fileId(), valueOffset, value.length);
@@ -283,7 +275,7 @@ public final class Bitcask implements AutoCloseable {
                 log.debug("delete key={} ignored: key not found", key);
                 return false;
             }
-            byte[] record = RecordCodec.encode(new Entry(key, new byte[0], System.currentTimeMillis(), true));
+            byte[] record = RecordCodec.encode(new Entry(key, new byte[0], true));
             rollIfNeeded(record.length);
             active.append(record);
             keyDir.remove(key);
@@ -451,7 +443,7 @@ public final class Bitcask implements AutoCloseable {
         try {
             List<HintFile.Item> items = new ArrayList<>(moved.size());
             for (Relocation r : moved) {
-                items.add(new HintFile.Item(r.key(), r.to().valueOffset(), r.to().valueSize(), r.to().timestamp()));
+                items.add(new HintFile.Item(r.key(), r.to().valueOffset(), r.to().valueSize()));
             }
             HintFile.write(tmp, items, dataSize);
             Files.move(tmp, dir.resolve(HintFile.fileName(mergeId)), StandardCopyOption.ATOMIC_MOVE);
@@ -503,7 +495,7 @@ public final class Bitcask implements AutoCloseable {
                 long recordOffset = merged.append(RecordCodec.encode(entry));
                 long valueOffset = recordOffset + RecordCodec.HEADER_SIZE + keyLength;
                 moved.add(new Relocation(entry.key(), current,
-                        new KeyDirEntry(mergeId, valueOffset, entry.value().length, entry.timestamp())));
+                        new KeyDirEntry(mergeId, valueOffset, entry.value().length)));
             }
         }
         return moved;

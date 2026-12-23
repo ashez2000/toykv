@@ -27,7 +27,7 @@ import java.util.zip.CheckedOutputStream;
  * startup can rebuild the keydir without reading the whole data file.
  *
  * <pre>
- * entries: | timestamp (8) | valueSize (4) | valueOffset (8) | keyLen (4) | key | ...
+ * entries: | valueSize (4) | valueOffset (8) | keyLen (4) | key | ...
  * footer:  | entryCount (4) | dataSize (8) | crc32 (4) |
  * </pre>
  *
@@ -40,13 +40,13 @@ public final class HintFile {
     private static final Logger log = LoggerFactory.getLogger(HintFile.class);
 
     private static final int FOOTER_SIZE = 4 + 8 + 4;
-    private static final int ENTRY_HEADER_SIZE = 8 + 4 + 8 + 4;
+    private static final int ENTRY_HEADER_SIZE = 4 + 8 + 4;
 
     private HintFile() {
     }
 
     /** One record's location in the data file. */
-    public record Item(String key, long valueOffset, int valueSize, long timestamp) {
+    public record Item(String key, long valueOffset, int valueSize) {
     }
 
     public static String fileName(int fileId) {
@@ -63,7 +63,6 @@ public final class HintFile {
 
             for (Item item : items) {
                 byte[] key = item.key().getBytes(StandardCharsets.UTF_8);
-                out.writeLong(item.timestamp());
                 out.writeInt(item.valueSize());
                 out.writeLong(item.valueOffset());
                 out.writeInt(key.length);
@@ -135,7 +134,6 @@ public final class HintFile {
             if (buf.remaining() < ENTRY_HEADER_SIZE) {
                 return Optional.empty();
             }
-            long timestamp = buf.getLong();
             int valueSize = buf.getInt();
             long valueOffset = buf.getLong();
             int keyLen = buf.getInt();
@@ -145,7 +143,7 @@ public final class HintFile {
             }
             byte[] key = new byte[keyLen];
             buf.get(key);
-            items.add(new Item(new String(key, StandardCharsets.UTF_8), valueOffset, valueSize, timestamp));
+            items.add(new Item(new String(key, StandardCharsets.UTF_8), valueOffset, valueSize));
         }
         if (buf.hasRemaining()) {
             return Optional.empty();
